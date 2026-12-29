@@ -1,88 +1,77 @@
 #!/bin/bash
+# kill_port.sh - see and stop what is listening on a port.
+#
+# Usage: ./kill_port.sh [options] [PORT...]
+#   (no port)   List all listening ports and ask which to free
+#   -s SIGNAL   Signal to send (default KILL)
+#                 TERM = ask politely, lets databases and servers clean up
+#                 INT  = same as Ctrl+C
+#                 KILL = force, cannot be ignored
+#   -y          Do not ask for confirmation
+#   -l          Only list, kill nothing
+# Examples: ./kill_port.sh 3000 8080
+#           ./kill_port.sh -y -s TERM 5432
 
-# Port Management Script for macOS
-# Usage: ./port_manager.sh PORT_NUMBER
+SIGNAL=KILL
+YES=no
+LIST=no
 
-# Check if port number is provided
-if [ -z "$1" ]; then
-    echo "❌ Error: Port number is required!"
-    echo ""
-    echo "Usage: $0 PORT_NUMBER"
-    echo ""
-    echo "Example:"
-    echo "  $0 8080"
-    echo "  $0 3000"
-    echo "  $0 5432"
-    exit 1
+usage() { sed -n '2,14s/^# \{0,1\}//p' "$0"; }
+
+while getopts "s:ylh" opt; do
+    case "$opt" in
+        s) SIGNAL="$OPTARG" ;;
+        y) YES=yes ;;
+        l) LIST=yes ;;
+        h) usage; exit 0 ;;
+        *) usage; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+case "$SIGNAL" in
+    TERM|INT|KILL|HUP|QUIT) ;;
+    *) echo "❌ Unknown signal: $SIGNAL (use TERM, INT, KILL, HUP or QUIT)"; exit 1 ;;
+esac
+
+PORTS=("$@")
+if [ ${#PORTS[@]} -eq 0 ]; then
+    lsof -iTCP -sTCP:LISTEN -n -P
+    [ "$LIST" = yes ] && exit 0
+    echo
+    read -r -p "Port(s) to free, space separated (Enter = quit): " -a PORTS
 fi
 
-PORT=$1
+for PORT in "${PORTS[@]}"; do
+    echo
+    if ! [[ "$PORT" =~ ^[0-9]{1,5}$ ]]; then
+        echo "❌ Invalid port: $PORT"
+        continue
+    fi
 
-echo "==================================="
-echo "Port Manager for macOS"
-echo "==================================="
-echo ""
-
-# Function to check if port is in use
-check_port() {
-    echo "Checking port $PORT..."
-    echo ""
-    
-    # Check if port is in use using lsof
-    if lsof -Pi :$PORT -sTCP:LISTEN -t >/dev/null 2>&1 ; then
-        echo "❌ Port $PORT is currently IN USE"
-        echo ""
-        echo "Process details:"
-        lsof -i :$PORT
-        echo ""
-        
-        # Get PID
-        PID=$(lsof -ti :$PORT)
-        echo "Process ID (PID): $PID"
-        echo ""
-        
-        read -p "Do you want to kill this process? (y/n): " choice
-        case "$choice" in 
-            y|Y ) 
-                kill -9 $PID
-                echo "✅ Process killed. Port $PORT is now free."
-                ;;
-            n|N ) 
-                echo "Process left running."
-                ;;
-            * ) 
-                echo "Invalid choice. Process left running."
-                ;;
-        esac
-    else
+    # LISTEN only: otherwise browsers connected to the port are killed too
+    PIDS=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN)
+    if [ -z "$PIDS" ]; then
         echo "✅ Port $PORT is AVAILABLE"
+        continue
     fi
-}
 
-# Function to find what's using a port
-find_process() {
-    echo "Finding process on port $PORT..."
-    lsof -i :$PORT
-}
+    echo "❌ Port $PORT is currently IN USE"
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN
+    [ "$LIST" = yes ] && continue
 
-# Function to kill process on port
-kill_port() {
-    PID=$(lsof -ti :$PORT)
-    if [ -z "$PID" ]; then
-        echo "No process found on port $PORT"
+    if [ "$YES" = no ]; then
+        read -r -p "Send $SIGNAL to this process? (y/n): " choice
+        case "$choice" in
+            y|Y) ;;
+            *) echo "Process left running."; continue ;;
+        esac
+    fi
+
+    # shellcheck disable=SC2086 # one PID per word
+    if kill -s "$SIGNAL" $PIDS; then
+        echo "✅ Sent $SIGNAL to the process on port $PORT."
     else
-        kill -9 $PID
-        echo "✅ Killed process on port $PORT"
+        echo "❌ Could not stop it. Try again with sudo."
     fi
-}
-
-# Main execution
-check_port
-
-echo ""
-echo "==================================="
-echo "Other useful commands:"
-echo "  Check port: lsof -i :$PORT"
-echo "  Kill port: kill -9 \$(lsof -ti :$PORT)"
-echo "  See all listening ports: lsof -iTCP -sTCP:LISTEN -n -P"
-echo "==================================="
+done

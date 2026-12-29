@@ -32,6 +32,7 @@ DEFAULT_LOG_PATH="/var/log/cert-expiry-check.log"
 DEFAULT_THRESHOLD_HOURS=48              # 48 hours (172,800 seconds)
 DEFAULT_CRON_SCHEDULE="0 */6 * * *"     # Every 6 hours
 DEFAULT_RELOAD_CMD="systemctl reload nginx"
+DEFAULT_CERTBOT_ARGS=""                 # Extra flags for "certbot renew"
 CRON_TAG="# [cert-expiry-auto-renewal]"
 
 # ==============================================================================
@@ -140,6 +141,7 @@ create_checker_script() {
     local log_file="$2"
     local threshold_seconds="$3"
     local reload_cmd="$4"
+    local certbot_args="${5:-}"
 
     info "Creating target script directory if needed..."
     mkdir -p "$(dirname "$target_script")"
@@ -166,6 +168,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/
 THRESHOLD=__THRESHOLD_PLACEHOLDER__
 LOG_FILE="__LOG_FILE_PLACEHOLDER__"
 RELOAD_CMD="__RELOAD_CMD_PLACEHOLDER__"
+CERTBOT_ARGS="__CERTBOT_ARGS_PLACEHOLDER__"
 
 # Ensure target log directory exists
 mkdir -p "$(dirname "$LOG_FILE")"
@@ -290,7 +293,8 @@ if [ "$RENEW_NEEDED" -eq 1 ]; then
     log_msg "Running Certbot renewal process..."
 
     # certbot renew checks and renews expiring certificates
-    if certbot renew --quiet; then
+    # CERTBOT_ARGS is unquoted on purpose: it holds several flags
+    if certbot renew --quiet $CERTBOT_ARGS; then
         log_msg "Certbot renewal command completed successfully."
 
         # Validate Nginx configuration syntax before reloading
@@ -331,6 +335,7 @@ EOF
     sed -i.bak "s|__THRESHOLD_PLACEHOLDER__|$threshold_seconds|g" "$target_script"
     sed -i.bak "s|__LOG_FILE_PLACEHOLDER__|$log_file|g" "$target_script"
     sed -i.bak "s|__RELOAD_CMD_PLACEHOLDER__|$reload_cmd|g" "$target_script"
+    sed -i.bak "s|__CERTBOT_ARGS_PLACEHOLDER__|$certbot_args|g" "$target_script"
     rm -f "${target_script}.bak"
 
     # Step 2: Make the script executable
@@ -355,7 +360,7 @@ install_cron_job() {
 
     # Filter out previous instances of this script or tag to prevent duplicates
     local cleaned_crontab
-    cleaned_crontab=$(echo "$current_crontab" | grep -v "$target_script" | grep -v "$CRON_TAG" || true)
+    cleaned_crontab=$(echo "$current_crontab" | grep -vF "$target_script" | grep -vF "$CRON_TAG" || true)
 
     # Build new crontab entry
     local new_entry
@@ -383,9 +388,9 @@ view_cron_status() {
     local current_crontab
     current_crontab=$(crontab -l 2>/dev/null || true)
 
-    if echo "$current_crontab" | grep -q "$CRON_TAG"; then
+    if echo "$current_crontab" | grep -qF "$CRON_TAG"; then
         success "Active certificate renewal cron job found:"
-        echo "$current_crontab" | grep "$CRON_TAG"
+        echo "$current_crontab" | grep -F "$CRON_TAG"
     else
         warning "No active certificate renewal cron job found in root's crontab."
     fi
@@ -401,7 +406,7 @@ remove_cron_job() {
 
     if echo "$current_crontab" | grep -q "$target_script"; then
         local cleaned_crontab
-        cleaned_crontab=$(echo "$current_crontab" | grep -v "$target_script" | grep -v "$CRON_TAG" || true)
+        cleaned_crontab=$(echo "$current_crontab" | grep -vF "$target_script" | grep -vF "$CRON_TAG" || true)
         
         if [[ -z "$cleaned_crontab" ]]; then
             crontab -r 2>/dev/null || true
@@ -533,6 +538,16 @@ interactive_setup() {
     read -rp "5. Web server reload command [$DEFAULT_RELOAD_CMD]: " user_reload_cmd
     local reload_cmd="${user_reload_cmd:-$DEFAULT_RELOAD_CMD}"
 
+    local certbot_args="$DEFAULT_CERTBOT_ARGS"
+    if [ -f "$script_path" ]; then
+        certbot_args=$(installed_value "$script_path" CERTBOT_ARGS)
+    fi
+
+    if ! safe_value "$script_path$log_file$reload_cmd" || ! valid_cron "$cron_schedule"; then
+        error "Invalid cron expression, or a value contains one of: \" \$ \` \\ | & ;"
+        return
+    fi
+
     # Configuration Summary & Confirmation
     section_header "Configuration Summary"
     printf "${BOLD}Checker Script Path:${NC} %s\n" "$script_path"
@@ -550,7 +565,7 @@ interactive_setup() {
     fi
 
     # Step 1 & 2: Generate script & make executable
-    create_checker_script "$script_path" "$log_file" "$threshold_seconds" "$reload_cmd"
+    create_checker_script "$script_path" "$log_file" "$threshold_seconds" "$reload_cmd" "$certbot_args"
 
     # Step 4: Schedule via Crontab
     install_cron_job "$script_path" "$cron_schedule"
@@ -577,6 +592,93 @@ interactive_setup() {
     echo "  - Cron Schedule   : $cron_schedule"
     echo "  - Log File        : $log_file"
     echo "  - View Logs       : sudo tail -f $log_file"
+}
+
+# ==============================================================================
+# Change Individual Settings of an Existing Setup
+# ==============================================================================
+
+# Read VARIABLE="value" (or VARIABLE=value) from the installed checker script
+installed_value() {
+    sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$1" | head -1
+}
+
+# Values end up inside double quotes in the generated script, via sed
+safe_value() {
+    [[ "$1" != *[\"\$\`\\\|\&\;]* ]]
+}
+
+valid_cron() {
+    [[ "$1" =~ ^@(hourly|daily|weekly|monthly|reboot)$ || "$1" =~ ^([0-9A-Za-z*/,-]+[[:space:]]+){4}[0-9A-Za-z*/,-]+$ ]]
+}
+
+configure_settings() {
+    local script_path
+    read -rp "Installed checker script [$DEFAULT_SCRIPT_PATH]: " script_path
+    script_path="${script_path:-$DEFAULT_SCRIPT_PATH}"
+
+    if [ ! -f "$script_path" ]; then
+        error "Nothing installed at '$script_path'. Run the full setup (option 1) first."
+        return
+    fi
+
+    local threshold log_file reload_cmd certbot_args cron_schedule choice value
+    threshold=$(installed_value "$script_path" THRESHOLD)
+    threshold=$(( ${threshold:-$((DEFAULT_THRESHOLD_HOURS * 3600))} / 3600 ))
+    log_file=$(installed_value "$script_path" LOG_FILE)
+    reload_cmd=$(installed_value "$script_path" RELOAD_CMD)
+    certbot_args=$(installed_value "$script_path" CERTBOT_ARGS)
+    cron_schedule=$( (crontab -l 2>/dev/null || true) | awk -v p=" $script_path " 'i = index($0, p) { print substr($0, 1, i - 1); exit }')
+    log_file="${log_file:-$DEFAULT_LOG_PATH}"
+    reload_cmd="${reload_cmd:-$DEFAULT_RELOAD_CMD}"
+    cron_schedule="${cron_schedule:-$DEFAULT_CRON_SCHEDULE}"
+
+    while true; do
+        section_header "Settings of $script_path"
+        echo "1) Threshold (hours) = $threshold"
+        echo "     Renew when a certificate expires within this time. Let's Encrypt suggests 720"
+        echo "     (30 days); a small value leaves little time to fix a failed renewal."
+        echo "2) Cron schedule     = $cron_schedule"
+        echo "     How often to check. Examples: '0 */6 * * *' every 6 hours, '0 3 * * *' daily at 03:00"
+        echo "3) Log file          = $log_file"
+        echo "4) Reload command    = $reload_cmd"
+        echo "     Runs after a renewal. Examples: 'systemctl reload apache2', 'docker restart web'"
+        echo "5) Certbot flags     = ${certbot_args:-none}"
+        echo "     --dry-run                     Test the renewal without changing certificates"
+        echo "     --cert-name example.com       Renew only this certificate"
+        echo "     --key-type rsa                RSA keys for very old clients (default: ecdsa)"
+        echo "     --preferred-challenges http   Force the HTTP challenge"
+        echo "     --no-random-sleep-on-renew    Renew at once, without certbot's random delay"
+        echo "     --post-hook /path/script.sh   Run a script after the attempt"
+        echo ""
+        read -rp "Setting to change, s = save, Enter = leave without saving: " choice
+
+        case "$choice" in
+            "") info "Nothing saved."; return ;;
+            s)
+                create_checker_script "$script_path" "$log_file" "$((threshold * 3600))" "$reload_cmd" "$certbot_args"
+                install_cron_job "$script_path" "$cron_schedule"
+                return
+                ;;
+            [1-5]) ;;
+            *) error "Invalid selection."; continue ;;
+        esac
+
+        read -rp "New value (Enter = keep$([ "$choice" = 5 ] && echo ", - = none")): " value
+        [ -z "$value" ] && continue
+        if ! safe_value "$value"; then
+            error "These characters are not allowed: \" \$ \` \\ | & ;"
+            continue
+        fi
+
+        case "$choice" in
+            1) if [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]]; then threshold="$value"; else error "Enter a number of hours."; fi ;;
+            2) if valid_cron "$value"; then cron_schedule="$value"; else error "Not a valid cron expression."; fi ;;
+            3) if [[ "$value" == /* ]]; then log_file="$value"; else error "Enter an absolute path."; fi ;;
+            4) reload_cmd="$value" ;;
+            5) if [ "$value" = "-" ]; then certbot_args=""; else certbot_args="$value"; fi ;;
+        esac
+    done
 }
 
 # ==============================================================================
@@ -639,9 +741,10 @@ main_menu() {
         echo "4) View / Verify Cron Schedule         (Step 4)"
         echo "5) List Active SSL Certificates"
         echo "6) Uninstall Auto-Renewal Setup"
+        echo "7) Change Settings (threshold, schedule, log, reload, certbot flags)"
         echo "0) Exit"
         echo ""
-        read -rp "Choose an option [0-6]: " choice
+        read -rp "Choose an option [0-7]: " choice
 
         case "$choice" in
             1)
@@ -670,13 +773,17 @@ main_menu() {
                 uninstall_all
                 pause
                 ;;
+            7)
+                configure_settings
+                pause
+                ;;
             0|q|Q)
                 echo ""
                 success "Goodbye!"
                 exit 0
                 ;;
             *)
-                error "Invalid selection. Please choose an option from 0 to 6."
+                error "Invalid selection. Please choose an option from 0 to 7."
                 pause
                 ;;
         esac
@@ -695,6 +802,7 @@ show_help() {
     echo "  --logs, -l        View the last 50 lines of the renewal log"
     echo "  --cron            View the current cron status"
     echo "  --list            List active Certbot certificates"
+    echo "  --configure       Change settings of an existing setup"
     echo "  --uninstall, -u   Uninstall auto-renewal script and cron job"
     echo "  --help, -h        Display this help message"
     echo ""
@@ -729,6 +837,9 @@ if [ $# -gt 0 ]; then
             ;;
         --list)
             list_certificates
+            ;;
+        --configure)
+            configure_settings
             ;;
         --uninstall|-u)
             uninstall_all

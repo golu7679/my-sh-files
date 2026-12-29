@@ -115,7 +115,7 @@ get_proxy_port() {
 
     local DOMAIN="$1"
 
-    grep proxy_pass "$NGINX_AVAILABLE/$DOMAIN" \
+    grep -E 'proxy_pass[[:space:]]' "$NGINX_AVAILABLE/$DOMAIN" \
         | grep -oE '[0-9]+' \
         | tail -1
 }
@@ -211,6 +211,12 @@ EOF
 
     success "Proxy created."
     success "$DOMAIN -> localhost:$PORT"
+
+    echo
+    read -p "Configure size limits, timeouts, headers etc. now? (y/n): " CONFIRM
+    if [[ "$CONFIRM" == "y" ]]; then
+        configure_domain "$DOMAIN"
+    fi
 }
 
 
@@ -231,6 +237,11 @@ add_static_website() {
 
     if [[ -z "$DOMAIN" || -z "$WEBSITE_PATH" ]]; then
         error "Domain and website path are required."
+        return
+    fi
+
+    if proxy_exists "$DOMAIN"; then
+        error "Domain already exists."
         return
     fi
 
@@ -606,10 +617,10 @@ change_port() {
 
     cp \
         "$NGINX_AVAILABLE/$DOMAIN" \
-        "$NGINX_AVAILABLE/$DOMAIN.bak"
+        "$BACKUP_DIR/$DOMAIN.bak"
 
     sed -i \
-        "s/:$CURRENT_PORT/:$NEW_PORT/g" \
+        "/proxy_pass[[:space:]]/s/:$CURRENT_PORT/:$NEW_PORT/g" \
         "$NGINX_AVAILABLE/$DOMAIN"
 
     if nginx -t; then
@@ -622,11 +633,527 @@ change_port() {
     else
 
         mv \
-            "$NGINX_AVAILABLE/$DOMAIN.bak" \
+            "$BACKUP_DIR/$DOMAIN.bak" \
             "$NGINX_AVAILABLE/$DOMAIN"
 
         error "Validation failed. Rollback applied."
     fi
+}
+
+###########################################
+# CONFIGURE DOMAIN
+###########################################
+
+# Every setting offered by the Configure menu, one per line:
+#   category | directive | scope | nginx default | example | use case
+# Scope: S = server block, L = "location /" block, H = top of the file (http).
+# "@" in an example becomes a name unique to the domain.
+# To offer another setting, add a line here. Nothing else needs to change.
+nginx_catalog() {
+    cat <<'EOF'
+Upload & body size|client_max_body_size|S|1m|50M|Max upload size. Raise it to fix "413 Request Entity Too Large" (0 = unlimited)
+Upload & body size|client_body_buffer_size|S|16k|128k|Memory per request body before it spills to a temp file on disk
+Upload & body size|client_header_buffer_size|S|1k|4k|Buffer for normal request headers
+Upload & body size|large_client_header_buffers|S|4 8k|4 32k|Raise to fix "400 Request Header Or Cookie Too Large" / "414 URI Too Long"
+Timeouts|proxy_connect_timeout|L|60s|10s|How long to wait for the app to accept a connection
+Timeouts|proxy_read_timeout|L|60s|300s|Raise to fix "504 Gateway Timeout" on slow APIs, or idle WebSockets dropping
+Timeouts|proxy_send_timeout|L|60s|300s|Max gap between two writes while sending the request to the app
+Timeouts|client_body_timeout|S|60s|120s|Max gap between two reads of an upload; raise for slow mobile uploads
+Timeouts|client_header_timeout|S|60s|15s|Time a client has to send its headers; lower to resist slowloris attacks
+Timeouts|send_timeout|S|60s|120s|Max gap between two writes of the response to the client
+Timeouts|keepalive_timeout|S|75s|65s|How long idle client connections stay open for reuse
+Headers sent to app|proxy_set_header Host|L|$proxy_host|$host|Domain name your app sees
+Headers sent to app|proxy_set_header X-Real-IP|L|not sent|$remote_addr|Client IP as a single value
+Headers sent to app|proxy_set_header X-Forwarded-For|L|not sent|$proxy_add_x_forwarded_for|Client IP chain; what Express "trust proxy" reads
+Headers sent to app|proxy_set_header X-Forwarded-Proto|L|not sent|$scheme|http or https; needed for secure cookies and correct redirects
+Headers sent to app|proxy_set_header X-Forwarded-Host|L|not sent|$host|Original host, for apps that build absolute URLs
+Headers sent to app|proxy_set_header X-Forwarded-Port|L|not sent|$server_port|Original port
+Headers sent to app|proxy_set_header X-Request-ID|L|not sent|$request_id|Unique id per request, to match nginx and app logs
+Headers sent to app|proxy_set_header Upgrade|L|not sent|$http_upgrade|WebSocket support (use together with Connection)
+Headers sent to app|proxy_set_header Connection|L|close|"upgrade"|WebSocket support (use together with Upgrade)
+Headers sent to app|proxy_http_version|L|1.0 or 1.1|1.1|1.1 is required for WebSockets and keepalive to the app
+Real client IP|set_real_ip_from|S|none|10.0.0.0/8 172.16.0.0/12|IPs of the load balancer/CDN in front of nginx (space separated). Never trust everyone
+Real client IP|real_ip_header|S|X-Real-IP|X-Forwarded-For|Header holding the real client IP (Cloudflare: CF-Connecting-IP)
+Real client IP|real_ip_recursive|S|off|on|Skip every trusted proxy in the chain, not only the last one
+Buffering & streaming|proxy_buffering|L|on|off|Turn off for Server-Sent Events, AI token streaming and live output
+Buffering & streaming|proxy_request_buffering|L|on|off|Turn off to stream big uploads straight to the app
+Buffering & streaming|proxy_buffers|L|8 4k or 8 8k|8 16k|Number and size of response buffers per connection. Raise this before proxy_buffer_size
+Buffering & streaming|proxy_buffer_size|L|4k or 8k|16k|Raise to fix "upstream sent too big header" (large cookies/JWT). Set proxy_buffers first
+Buffering & streaming|proxy_busy_buffers_size|L|8k or 16k|32k|Must be at least proxy_buffer_size and under the total of proxy_buffers
+Buffering & streaming|proxy_max_temp_file_size|L|1024m|0|Disk space per buffered response (0 = never write to disk)
+Caching|expires|L|off|7d|Browser cache lifetime (7d, max, -1 for no-cache)
+Caching|proxy_cache_path|H|none|/var/cache/nginx-@ keys_zone=@:10m max_size=1g inactive=60m|Step 1 of server-side caching: create the cache storage
+Caching|proxy_cache|L|off|@|Step 2: use the storage created by proxy_cache_path
+Caching|proxy_cache_valid|L|none|200 302 10m|Step 3: which status codes to cache, and for how long
+Caching|proxy_cache_bypass|L|none|$http_authorization $cookie_session|Skip the cache for logged-in users
+Caching|proxy_no_cache|L|none|$http_authorization $cookie_session|Do not store responses of logged-in users
+Caching|proxy_cache_use_stale|L|off|error timeout updating http_502|Serve the old copy while the app is down
+Caching|open_file_cache|S|off|max=1000 inactive=20s|Cache file handles; helps busy static sites
+Compression|gzip|S|off|on|Compress responses to save bandwidth
+Compression|gzip_types|S|text/html|text/css text/plain application/json application/javascript image/svg+xml|Content types to compress (html is always included)
+Compression|gzip_comp_level|S|1|5|1 = fastest, 9 = smallest. 4 to 6 is the sweet spot
+Compression|gzip_min_length|S|20|1024|Do not compress responses smaller than this many bytes
+Compression|gzip_proxied|S|off|any|Also compress when the request came through another proxy/CDN
+Compression|gzip_vary|S|off|on|Send "Vary: Accept-Encoding" so CDNs cache correctly
+Security & access|allow|S|everyone|203.0.113.5 10.0.0.0/8|ONLY these IPs may open the site, all others get 403 (space separated)
+Security & access|deny|S|nobody|198.51.100.7|Block these IPs, all others may enter (replaces the allow list)
+Security & access|auth_basic|S|off|"Restricted"|Password prompt. Set auth_basic_user_file first
+Security & access|auth_basic_user_file|S|none|/etc/nginx/.htpasswd|Password file; add lines of the form user:$(openssl passwd -apr1)
+Security & access|server_tokens|S|on|off|Hide the nginx version in headers and error pages
+Security & access|add_header Strict-Transport-Security|S|not sent|"max-age=31536000" always|Force HTTPS in browsers. Only set once SSL works; hard to undo
+Security & access|add_header X-Frame-Options|S|not sent|"SAMEORIGIN" always|Stop other sites from embedding yours (clickjacking)
+Security & access|add_header X-Content-Type-Options|S|not sent|"nosniff" always|Stop browsers guessing content types
+Security & access|add_header Referrer-Policy|S|not sent|"strict-origin-when-cross-origin" always|Limit the referrer sent to other sites
+Security & access|add_header Permissions-Policy|S|not sent|"camera=(), microphone=(), geolocation=()" always|Turn off browser features you do not use
+Security & access|add_header Content-Security-Policy|S|not sent|"default-src 'self'" always|Limit where scripts/styles load from. Test well, it can break pages
+Security & access|add_header Access-Control-Allow-Origin|S|not sent|"https://app.example.com" always|CORS: site allowed to call this API. Skip if your app already sends it
+Security & access|proxy_hide_header|L|none|X-Powered-By Server|Response headers of the app to hide (space separated)
+Rate limiting|limit_req_zone|H|none|$binary_remote_addr zone=@_req:10m rate=10r/s|Step 1: requests allowed per IP
+Rate limiting|limit_req|S|off|zone=@_req burst=20 nodelay|Step 2: turn the request limit on; burst = extra requests tolerated
+Rate limiting|limit_req_status|S|503|429|Status code for limited requests
+Rate limiting|limit_conn_zone|H|none|$binary_remote_addr zone=@_conn:10m|Step 1: count open connections per IP
+Rate limiting|limit_conn|S|off|@_conn 20|Step 2: max open connections per IP
+Rate limiting|limit_rate|S|0|1m|Max download speed per connection, in bytes per second
+Rate limiting|limit_rate_after|S|0|10m|Full speed for this much data, then apply limit_rate
+Logs|access_log|S|/var/log/nginx/access.log|/var/log/nginx/@.access.log|Separate access log for this domain ("off" disables it)
+Logs|error_log|S|/var/log/nginx/error.log|/var/log/nginx/@.error.log warn|Separate error log; levels: debug info notice warn error crit
+Logs|log_not_found|S|on|off|Stop logging missing files such as favicon.ico
+HTTP & TLS|http2|S|off|on|Faster page loads over HTTPS (needs nginx 1.25.1 or newer)
+HTTP & TLS|ssl_protocols|S|TLSv1.2 TLSv1.3|TLSv1.2 TLSv1.3|TLS versions to accept
+HTTP & TLS|ssl_session_timeout|S|5m|1d|How long clients may resume a TLS session
+HTTP & TLS|ssl_session_cache|S|none|shared:@_ssl:10m|Share TLS sessions between workers for faster reconnects
+Files & routing|root|S|html|/var/www/site|Folder of a static website
+Files & routing|index|S|index.html|index.html index.htm|File served for a folder
+Files & routing|try_files|L|none|$uri $uri/ /index.html|SPA fallback. For a real 404 use: $uri $uri/ =404 (static sites only)
+Files & routing|error_page|S|none|502 503 504 /50x.html|Custom error page
+Files & routing|autoindex|L|off|on|List the files of a folder that has no index
+Files & routing|charset|S|off|utf-8|Add the charset to Content-Type
+Files & routing|sendfile|S|off|on|Faster static file delivery
+Files & routing|proxy_redirect|L|default|http:// https://|Rewrite Location headers when the app redirects to the wrong URL
+Files & routing|proxy_intercept_errors|L|off|on|Show nginx error_page instead of the error page of the app
+EOF
+}
+
+# directive_edit get|set FILE SCOPE KEYS [LINES]
+# get: print the value of KEYS. set: remove KEYS (separated by commas), then
+# insert LINES; prints the new file. If the directive already lives in
+# "location /" or the server block, that place wins over SCOPE: nginx ignores
+# inherited values (all headers included) once the inner block defines its own.
+# Blocks that only redirect (certbot's port 80 block) are left alone.
+# Exit codes: 3 = block not found, 4 = line too unusual to edit safely.
+# ponytail: line based, expects "server {" and "location / {" on their own line
+directive_edit() {
+    MODE="$1" SCOPE="$3" KEYS="$4" LINES_NEW="${5:-}" awk '
+    function code(s) {
+        gsub(/"[^"]*"/, "q", s); gsub(/\047[^\047]*\047/, "q", s)
+        gsub(/\$\{[^}]*\}/, "v", s); sub(/(^|[ \t])#.*/, "", s)
+        sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s)
+        return s
+    }
+    function flat(s) {
+        gsub(/[ \t\r]+/, " ", s); sub(/^ /, "", s)
+        return s
+    }
+    function match_key(s,   k) {
+        s = tolower(s)
+        for (k = 1; k <= nk; k++) if (index(s, key[k] " ") == 1 || index(s, key[k] ";") == 1) return k
+        return 0
+    }
+    function emit(ind,   j) {
+        for (j = 1; j <= nl; j++) print ind new[j]
+    }
+    BEGIN {
+        nk = split(tolower(ENVIRON["KEYS"]), key, ",")
+        nl = split(ENVIRON["LINES_NEW"], new, "\n")
+        if (ENVIRON["LINES_NEW"] == "") nl = 0
+        for (k = 1; k <= nk; k++) { split(key[k], w, " "); fam[w[1]] = 1 }
+    }
+    { raw[NR] = $0 }
+    END {
+        depth = 0; b = 0; fresh = 1; inloc = 0; first = 0
+        for (i = 1; i <= NR; i++) {
+            c = code(raw[i]); f = flat(raw[i])
+            if (fresh && c != "") {
+                first = i
+                if (depth == 0 && c ~ /^server[ \t]*\{$/) { b++; sopen[b] = i }
+                if (depth == 1 && b && c ~ /^location[ \t]+\/[ \t]*\{$/) { lopen[b] = i; inloc = 1 }
+                if (depth > 0 && c ~ /^(root|proxy_pass|location)[ \t]/) real[b] = 1
+                lev[i] = depth == 0 ? "H" : depth == 1 ? "S" : (depth == 2 && inloc) ? "L" : ""
+                split(c, w, /[ \t]/)
+                if (w[1] in fam) has[b, lev[i]] = 1
+            }
+            blk[i] = b; stmt[i] = first
+            o = gsub(/\{/, "{", c); x = gsub(/\}/, "}", c)
+            depth += o - x
+            if (depth < 2) inloc = 0
+            if (c != "") fresh = (c ~ /[;{}]$/)
+        }
+        n = 0
+        for (j = 1; j <= b; j++) {
+            if (!real[j]) continue
+            t = ENVIRON["SCOPE"]
+            if (t != "H") {
+                if (has[j, "L"]) t = "L"
+                else if (has[j, "S"]) t = "S"
+                if (t == "L" && !(j in lopen)) continue
+            }
+            at[j] = t; n++
+            open[t == "L" ? lopen[j] : sopen[j]] = t
+        }
+        if (!n) exit 3
+
+        for (i = 1; i <= NR; i++) {
+            s = stmt[i]
+            k = 0
+            if (s && lev[s] != "" && code(raw[i]) != "")
+                if (ENVIRON["SCOPE"] == "H" ? lev[s] == "H" : lev[s] == at[blk[s]])
+                    k = match_key(flat(raw[s]))
+            hit[i] = k
+            if (k && code(raw[i]) ~ /;.*[^ \t]/) {
+                c = code(raw[i]); sub(/;$/, "", c)
+                if (c ~ /[;{}]/) exit 4
+            }
+        }
+        if (ENVIRON["MODE"] == "get") {
+            for (i = 1; i <= NR; i++) {
+                if (!hit[i]) continue
+                if (!got) got = blk[i] + 1
+                if (blk[i] + 1 != got) continue
+                v = flat(raw[i])
+                if (stmt[i] == i) v = substr(v, length(key[hit[i]]) + 2)
+                sub(/;[ ]*(#.*)?$/, "", v)
+                out = out (out == "" ? "" : " ") v
+            }
+            if (out != "") print out
+            exit 0
+        }
+        if (ENVIRON["SCOPE"] == "H") emit("")
+        for (i = 1; i <= NR; i++) {
+            if (hit[i]) continue
+            print raw[i]
+            if (ENVIRON["SCOPE"] != "H" && i in open) emit(open[i] == "L" ? "        " : "    ")
+        }
+    }' "$2"
+}
+
+# Reject values that would end the directive early. Quoted text may hold anything.
+valid_value() {
+    local REST
+    REST=$(printf '%s' "$1" | sed -e 's/"[^"]*"//g' -e "s/'[^']*'//g" -e 's/\${[^}]*}//g')
+    [[ -n "$1" && "$1" != *$'\n'* && ! "$REST" =~ [\;\{\}\#\"\'] ]]
+}
+
+# set_directive DOMAIN SCOPE KEYS LINES : edit, test, reload, or roll back
+set_directive() {
+    local DOMAIN="$1" SCOPE="$2" KEYS="$3" NEW_LINES="$4"
+    local FILE="$NGINX_AVAILABLE/$DOMAIN" LE_OPTIONS="/etc/letsencrypt/options-ssl-nginx.conf"
+    local NEW OLD RC=0
+
+    # Certbot's shared file already sets these; a second copy fails or is ignored
+    if [[ "$KEYS" == ssl_* ]] && grep -q "$LE_OPTIONS" "$FILE" \
+        && grep -qE "^[[:space:]]*$KEYS[[:space:]]" "$LE_OPTIONS" 2>/dev/null; then
+        error "$KEYS is managed by certbot in $LE_OPTIONS. Change it there."
+        return 1
+    fi
+
+    NEW=$(mktemp)
+    OLD=$(mktemp)
+    cp "$FILE" "$OLD"
+    directive_edit set "$FILE" "$SCOPE" "$KEYS" "$NEW_LINES" > "$NEW" || RC=$?
+
+    if [[ $RC -ne 0 ]]; then
+        rm -f "$NEW" "$OLD"
+        case $RC in
+            3) error "No suitable 'server {' / 'location / {' block found. Edit $FILE by hand." ;;
+            4) error "This setting shares a line with others. Edit $FILE by hand." ;;
+            *) error "Could not edit $FILE." ;;
+        esac
+        return 1
+    fi
+
+    # cat keeps the owner, permissions and symlinks of the config file
+    cat "$NEW" > "$FILE"
+
+    if ! nginx -t; then
+        cat "$OLD" > "$FILE"
+        rm -f "$NEW" "$OLD"
+        error "Nginx rejected the change (reason above). Previous config restored."
+        return 1
+    fi
+    rm -f "$NEW" "$OLD"
+
+    if [[ ! -L "$NGINX_ENABLED/$DOMAIN" ]]; then
+        warning "Saved, but this domain is disabled: nginx checks it only once enabled."
+    elif systemctl reload nginx; then
+        success "Saved and nginx reloaded."
+    else
+        warning "Saved, but nginx could not be reloaded."
+    fi
+}
+
+# Turn one setting and its value into the config lines, then apply them
+apply_setting() {
+    local DOMAIN="$1" KEY="$2" SCOPE="$3" VALUE="$4"
+    local KEYS="$KEY" OUT="" ITEM ITEMS
+
+    case "$KEY" in
+        allow|deny) KEYS="allow,deny" ;;
+    esac
+
+    if [[ -n "$VALUE" ]]; then
+        case "$KEY" in
+            allow|deny|set_real_ip_from|proxy_hide_header)
+                read -r -a ITEMS <<< "$VALUE"
+                for ITEM in "${ITEMS[@]}"; do
+                    OUT+="$KEY $ITEM;"$'\n'
+                done
+                [[ "$KEY" == "allow" ]] && OUT+="deny all;"$'\n'
+                OUT="${OUT%$'\n'}"
+            ;;
+            *) OUT="$KEY $VALUE;" ;;
+        esac
+    fi
+
+    set_directive "$DOMAIN" "$SCOPE" "$KEYS" "$OUT"
+}
+
+# Ask for a value: Enter = cancel, e = example, r = remove
+prompt_setting() {
+    local DOMAIN="$1" KEY="$2" SCOPE="$3" EXAMPLE="$4" VALUE
+
+    echo
+    read -r -p "$KEY (Enter=cancel, e=use example, r=remove): " VALUE || return 0
+    VALUE="${VALUE%;}"
+
+    case "$VALUE" in
+        "") return 0 ;;
+        r)  VALUE="" ;;
+        e)  VALUE="$EXAMPLE" ;;
+    esac
+
+    if [[ -n "$VALUE" ]] && ! valid_value "$VALUE"; then
+        error 'Invalid value. Put text containing ; { } or # inside "double quotes".'
+    else
+        apply_setting "$DOMAIN" "$KEY" "$SCOPE" "$VALUE" || true
+    fi
+    pause
+}
+
+configure_category() {
+    local DOMAIN="$1" CATEGORY="$2"
+    local SLUG="${DOMAIN//[^a-zA-Z0-9]/_}"
+    local CAT KEY SCOPE DEFAULT EXAMPLE USE CURRENT CHOICE N
+    local KEYS SCOPES EXAMPLES
+
+    while true; do
+        clear
+        info "$DOMAIN > $CATEGORY"
+        echo
+
+        KEYS=(); SCOPES=(); EXAMPLES=()
+        while IFS='|' read -r CAT KEY SCOPE DEFAULT EXAMPLE USE; do
+            [[ "$CAT" == "$CATEGORY" ]] || continue
+            EXAMPLE="${EXAMPLE//@/$SLUG}"
+            KEYS+=("$KEY"); SCOPES+=("$SCOPE"); EXAMPLES+=("$EXAMPLE")
+            CURRENT=$(directive_edit get "$NGINX_AVAILABLE/$DOMAIN" "$SCOPE" "$KEY" || true)
+
+            if [[ -n "$CURRENT" ]]; then
+                printf "%2d. %s = ${GREEN}%s${NC}\n" "${#KEYS[@]}" "$KEY" "$CURRENT"
+            else
+                printf "%2d. %s ${YELLOW}(not set, default: %s)${NC}\n" "${#KEYS[@]}" "$KEY" "$DEFAULT"
+            fi
+            printf "    Use    : %s\n    Example: %s\n" "$USE" "$EXAMPLE"
+        done < <(nginx_catalog)
+
+        echo
+        read -r -p "Setting to change (Enter = back): " CHOICE || return 0
+        [[ -z "$CHOICE" ]] && return 0
+
+        if [[ "$CHOICE" =~ ^[0-9]{1,3}$ ]] && (( 10#$CHOICE >= 1 && 10#$CHOICE <= ${#KEYS[@]} )); then
+            N=$((10#$CHOICE - 1))
+            prompt_setting "$DOMAIN" "${KEYS[$N]}" "${SCOPES[$N]}" "${EXAMPLES[$N]}"
+        else
+            error "Invalid option."
+            pause
+        fi
+    done
+}
+
+# Guided setup for a server that sits behind Cloudflare or a load balancer
+configure_trust_proxy() {
+    local DOMAIN="$1" CHOICE IPS HEADER TLS ITEM ITEMS OUT=""
+
+    clear
+    info "Trust Proxy: $DOMAIN"
+    echo
+    echo "Use this when a CDN or load balancer sits in FRONT of this server, so that"
+    echo "logs, rate limits and your app see the visitor's IP and not the proxy's."
+    echo "Nginx already sends X-Forwarded-For/Proto to your app; in Express also set"
+    echo "app.set('trust proxy', 1), or 2 behind a CDN."
+    echo
+    echo "1. Cloudflare (downloads its official IP list)"
+    echo "2. Other proxy / load balancer"
+    echo "3. Stop trusting any proxy"
+    echo
+    read -r -p "Choice (Enter = back): " CHOICE || return 0
+
+    case "$CHOICE" in
+        1)
+            HEADER="CF-Connecting-IP"
+            if ! IPS=$(curl -fsS --connect-timeout 5 https://www.cloudflare.com/ips-v4 \
+                && echo && curl -fsS --connect-timeout 5 https://www.cloudflare.com/ips-v6); then
+                error "Could not download the Cloudflare IP list."
+                pause
+                return 0
+            fi
+        ;;
+        2)
+            read -r -p "Proxy IPs or ranges, space separated (e.g. 10.0.0.0/8): " IPS || return 0
+            read -r -p "Header with the client IP [X-Forwarded-For]: " HEADER || return 0
+            HEADER="${HEADER:-X-Forwarded-For}"
+        ;;
+        3)
+            set_directive "$DOMAIN" S "set_real_ip_from,real_ip_header,real_ip_recursive" "" || true
+            warning "If you had set X-Forwarded-Proto to \$http_x_forwarded_proto, set it back to \$scheme."
+            pause
+            return 0
+        ;;
+        *) return 0 ;;
+    esac
+
+    read -r -a ITEMS <<< "${IPS//$'\n'/ }"
+    for ITEM in "${ITEMS[@]}"; do
+        if [[ ! "$ITEM" =~ ^[0-9a-fA-F.:]+(/[0-9]+)?$ || "$ITEM" =~ /0+$ ]]; then
+            error "Not accepted as a trusted proxy: $ITEM"
+            pause
+            return 0
+        fi
+        OUT+="set_real_ip_from $ITEM;"$'\n'
+    done
+
+    if [[ -z "$OUT" || ! "$HEADER" =~ ^[A-Za-z0-9-]+$ ]]; then
+        error "At least one IP and a valid header name are required."
+        pause
+        return 0
+    fi
+
+    OUT+="real_ip_header $HEADER;"$'\n'"real_ip_recursive on;"
+
+    if set_directive "$DOMAIN" S "set_real_ip_from,real_ip_header,real_ip_recursive" "$OUT"; then
+        echo
+        echo "If that proxy handles HTTPS and reaches this server over plain HTTP, your app"
+        echo "must be told the original protocol, or it may redirect in a loop."
+        read -r -p "Pass on the proxy's X-Forwarded-Proto? (y/n) [n]: " TLS || return 0
+        if [[ "$TLS" == "y" ]]; then
+            apply_setting "$DOMAIN" "proxy_set_header X-Forwarded-Proto" L '$http_x_forwarded_proto' || true
+        fi
+    fi
+    pause
+}
+
+# Any nginx directive that is not in the catalog
+configure_custom() {
+    local DOMAIN="$1" KEY VALUE WHERE SCOPE=S
+
+    clear
+    info "Any other nginx directive: $DOMAIN"
+    echo "Full list: https://nginx.org/en/docs/dirindex.html"
+    echo
+    read -r -p "Directive (e.g. proxy_cookie_path): " KEY || return 0
+    [[ -z "$KEY" ]] && return 0
+
+    case "$KEY" in
+        proxy_set_header|add_header|include|rewrite|set|sub_filter|error_page|proxy_cookie_path|proxy_cookie_domain)
+            # These may appear many times, so the first argument is part of the key
+            read -r -p "First argument (e.g. the header name): " VALUE || return 0
+            if ! valid_value "$VALUE" || [[ "$VALUE" == *[,\ ]* ]]; then
+                error "Invalid argument."
+                pause
+                return 0
+            fi
+            KEY="$KEY $VALUE"
+        ;;
+        listen|server_name|server|location|if|proxy_pass|ssl_certificate|ssl_certificate_key)
+            error "$KEY is managed by the other menu options (Add Proxy, Change Port, Enable SSL)."
+            pause
+            return 0
+        ;;
+        *)
+            if [[ ! "$KEY" =~ ^[a-z0-9_]+$ ]]; then
+                error "Invalid directive name."
+                pause
+                return 0
+            fi
+        ;;
+    esac
+
+    echo "Current: $(directive_edit get "$NGINX_AVAILABLE/$DOMAIN" S "$KEY" || true)"
+    read -r -p "Where? 1 = whole site, 2 = only 'location /' [1]: " WHERE || return 0
+    [[ "$WHERE" == "2" ]] && SCOPE=L
+
+    if [[ "$KEY" == include\ * ]]; then
+        read -r -p "Type r to remove, or Enter to add: " VALUE || return 0
+        if [[ "$VALUE" == "r" ]]; then
+            set_directive "$DOMAIN" "$SCOPE" "$KEY" "" || true
+        else
+            set_directive "$DOMAIN" "$SCOPE" "$KEY" "$KEY;" || true
+        fi
+        pause
+        return 0
+    fi
+
+    prompt_setting "$DOMAIN" "$KEY" "$SCOPE" ""
+}
+
+configure_domain() {
+    local DOMAIN="${1:-}" CHOICE LINE N
+    local CATEGORIES=()
+
+    if [[ -z "$DOMAIN" ]]; then
+        clear
+        select_domain_prompt "Domain to configure (number or name): " || return 0
+        DOMAIN="$SELECTED_DOMAIN"
+    fi
+
+    if ! proxy_exists "$DOMAIN"; then
+        error "Proxy not found."
+        return 0
+    fi
+
+    while IFS= read -r LINE; do
+        CATEGORIES+=("$LINE")
+    done < <(nginx_catalog | awk -F'|' '!seen[$1]++ { print $1 }')
+
+    while true; do
+        clear
+        info "Configure: $DOMAIN"
+        [[ -n "$(get_proxy_port "$DOMAIN")" ]] || warning "Static website: settings about the app/proxy have no effect here."
+        echo
+        for N in "${!CATEGORIES[@]}"; do
+            printf "%2d. %s\n" "$((N + 1))" "${CATEGORIES[$N]}"
+        done
+        echo
+        echo " t. Trust Proxy (behind Cloudflare / a load balancer)"
+        echo " c. Any other nginx directive"
+        echo " v. View config file"
+        echo
+        read -r -p "Choice (Enter = back): " CHOICE || return 0
+
+        case "$CHOICE" in
+            "") return 0 ;;
+            t) configure_trust_proxy "$DOMAIN" ;;
+            c) configure_custom "$DOMAIN" ;;
+            v) clear; cat "$NGINX_AVAILABLE/$DOMAIN"; echo; pause ;;
+            *)
+                if [[ "$CHOICE" =~ ^[0-9]{1,3}$ ]] && (( 10#$CHOICE >= 1 && 10#$CHOICE <= ${#CATEGORIES[@]} )); then
+                    configure_category "$DOMAIN" "${CATEGORIES[$((10#$CHOICE - 1))]}"
+                else
+                    error "Invalid option."
+                    pause
+                fi
+            ;;
+        esac
+    done
 }
 
 ###########################################
@@ -1133,7 +1660,9 @@ main_menu() {
     echo "24. Reload Nginx"
     echo "25. Fix Oracle Cloud Firewall (Open Ports 80/443)"
     echo
-    echo "26. Exit"
+    echo "26. Configure Domain (upload size, timeouts, trust proxy, headers, cache...)"
+    echo
+    echo "27. Exit"
     echo
 
     read -p "Select option: " OPTION
@@ -1277,6 +1806,11 @@ run_application() {
             ;;
 
             26)
+                configure_domain
+                pause
+            ;;
+
+            27)
 
                 clear
 
@@ -1302,11 +1836,15 @@ run_application() {
 # ENTRY POINT
 ###########################################
 
-require_root
+# Sourcing the file (as the test does) only loads the functions
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
 
-# Create base and backup directories
-mkdir -p "$BASE_DIR"
-mkdir -p "$BACKUP_DIR"
+    require_root
 
-install_dependencies
-run_application
+    # Create base and backup directories
+    mkdir -p "$BASE_DIR"
+    mkdir -p "$BACKUP_DIR"
+
+    install_dependencies
+    run_application
+fi

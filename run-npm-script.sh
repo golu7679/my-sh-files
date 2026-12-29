@@ -1,4 +1,10 @@
 #!/bin/sh
+# run-npm-script.sh - pick a package.json script from a list and run it.
+#
+# Type the number, optionally followed by arguments for the script: 3 --watch
+# PM chooses the package manager (npm, pnpm, yarn, bun): PM=pnpm ./run-npm-script.sh
+
+PM="${PM:-npm}"
 
 # ---- Colors ----
 RED='\033[0;31m'
@@ -40,10 +46,10 @@ echo "$SCRIPTS" | while IFS='|' read index name value; do
 done
 
 printf "${BLUE}--------------------------------------------------${RESET}\n"
-printf "${CYAN}Enter script number to run or press Q to quit:${RESET} "
+printf "${CYAN}Enter script number (plus arguments, e.g. 3 --watch) or Q to quit:${RESET} "
 
 # ---- Read input ----
-read INPUT
+read -r INPUT ARGS
 
 # ---- Quit option ----
 case "$INPUT" in
@@ -62,5 +68,11 @@ if [ -z "$SCRIPT_NAME" ]; then
 fi
 
 # ---- Run script ----
-printf "\n${GREEN}▶ Running:${RESET} ${BOLD}npm run %s${RESET}\n\n" "$SCRIPT_NAME"
-npm run "$SCRIPT_NAME"
+printf "\n${GREEN}▶ Running:${RESET} ${BOLD}%s run %s %s${RESET}\n\n" "$PM" "$SCRIPT_NAME" "$ARGS"
+
+# Arguments are split on spaces, without globbing. ponytail: no quoted arguments
+set -f
+set -- $ARGS
+# Only npm needs "--" to hand arguments over to the script
+[ "$PM" = npm ] && [ $# -gt 0 ] && set -- -- "$@"
+"$PM" run "$SCRIPT_NAME" "$@"

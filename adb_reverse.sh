@@ -1,4 +1,15 @@
 #!/bin/bash
+# adb_reverse.sh - let Android devices reach servers on this computer.
+#
+# Usage: ./adb_reverse.sh [PORT | DEVICE_PORT:COMPUTER_PORT]...
+#   ./adb_reverse.sh                 Asks for the ports (default 8000 8081)
+#   ./adb_reverse.sh 3000 8081       Same port on both sides
+#   ./adb_reverse.sh 8000:3000       localhost:8000 on the device = port 3000 here
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  sed -n '2,7s/^# \{0,1\}//p' "$0"
+  exit 0
+fi
 
 echo "Fetching connected devices info..."
 
@@ -42,8 +53,27 @@ IFS=$OLDIFS
 
 # Ask for multiple device selection
 echo ""
-echo "Enter the numbers of the devices to reverse ports (e.g. 1 2 3):"
+echo "Enter the numbers of the devices to reverse ports (e.g. 1 2 3, or 'all'):"
 read -r -a selections
+if [ "${selections[0]}" = "all" ]; then
+  selections=($(seq 1 ${#device_serials[@]}))
+fi
+
+ports=("$@")
+if [ ${#ports[@]} -eq 0 ]; then
+  echo ""
+  echo "Ports to reverse. Metro uses 8081; DEVICE:COMPUTER maps different ports (8000:3000)."
+  echo "Type 'clear' to remove all reversed ports instead."
+  read -r -p "Ports [8000 8081]: " -a ports
+  [ ${#ports[@]} -eq 0 ] && ports=(8000 8081)
+fi
+
+for port in "${ports[@]}"; do
+  if [ "$port" != "clear" ] && ! [[ "$port" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]]; then
+    echo "Invalid port: $port"
+    exit 1
+  fi
+done
 
 for num in "${selections[@]}"; do
   if [[ "$num" =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#device_serials[@]} )); then
@@ -55,10 +85,16 @@ for num in "${selections[@]}"; do
     echo "You selected: $selected_device"
     echo "Reversing ports on $selected_serial..."
 
-    adb -s "$selected_serial" reverse tcp:8000 tcp:8000
-    adb -s "$selected_serial" reverse tcp:8081 tcp:8081
+    for port in "${ports[@]}"; do
+      if [ "$port" = "clear" ]; then
+        adb -s "$selected_serial" reverse --remove-all
+      else
+        adb -s "$selected_serial" reverse "tcp:${port%%:*}" "tcp:${port##*:}"
+      fi
+    done
 
-    echo "Reverse TCP done for $selected_serial"
+    echo "Active on $selected_serial:"
+    adb -s "$selected_serial" reverse --list
   else
     echo "Invalid selection: $num"
   fi

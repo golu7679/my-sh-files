@@ -1,90 +1,102 @@
 #!/bin/bash
-# update-remote-branch.sh
+# git.sh - small git helpers. Run without arguments for a menu.
 #
-# Description: Updates a specified local branch with the latest changes from its remote counterpart
-# without switching to that branch. Perfect when working on a feature branch but need to refresh
-# other branches (like 'dev' or 'main') in the background.
+#   ./git.sh update <branch>   Refresh a local branch from the remote without switching to it
+#   ./git.sh <branch>          Same as above
+#   ./git.sh undo [count]      Undo the last commit(s), files keep their changes (default 1)
+#   ./git.sh undo-push [count] Undo the last commit(s) and force push the branch
 #
-# Usage: ./update-remote-branch.sh <branch-name>
-# Example: ./update-remote-branch.sh dev
-#          (Updates local 'dev' from origin/dev while staying on current branch)
-#
-# Key Features:
-# - Stays on current branch (no checkout/switching)
-# - Fast-forwards local branch to match remote
-# - Safe - doesn't affect working directory or current branch
-# - Shows before/after status for verification
+# Settings (environment variables):
+#   REMOTE=origin   Remote to fetch from / push to
+#   RESET=mixed     How "undo" treats the changes:
+#                     soft  = keep them staged
+#                     mixed = keep them unstaged
+#                     hard  = DELETE them
+# Example: RESET=soft ./git.sh undo 2
 
-BRANCH_NAME="$1"
+REMOTE="${REMOTE:-origin}"
+RESET="${RESET:-mixed}"
 
-if [ -z "$BRANCH_NAME" ]; then
-    echo "❌ Error: Please specify a branch name"
-    echo "Usage: $0 <branch-name>"
-    echo "Example: $0 dev"
-    exit 1
-fi
+update_branch() {
+    local branch="$1"
+    if [ -z "$branch" ]; then
+        echo "❌ Please specify a branch name"
+        return 1
+    fi
 
-echo "🔄 Updating local '$BRANCH_NAME' from origin/$BRANCH_NAME"
-echo "📍 Current branch: $(git branch --show-current)"
-echo ""
+    echo "🔄 Updating local '$branch' from $REMOTE/$branch"
+    if [ "$branch" = "$(git branch --show-current)" ]; then
+        # git refuses to fetch into the checked out branch
+        git pull --ff-only "$REMOTE" "$branch" || return 1
+    else
+        git fetch "$REMOTE" "$branch:$branch" || return 1
+    fi
+    echo "✅ '$branch' is now at: $(git log -1 --oneline "$branch" --)"
+}
 
-# Check if local branch exists
-if ! git show-ref --verify --quiet refs/heads/"$BRANCH_NAME"; then
-    echo "⚠️  Local '$BRANCH_NAME' branch doesn't exist. Creating..."
-fi
+undo_commits() {
+    local push="$1" count="${2:-1}" branch answer
+    branch=$(git branch --show-current)
 
-# Show status before update
-echo "📊 Before update:"
-git log --oneline origin/"$BRANCH_NAME".."$BRANCH_NAME" 2>/dev/null | head -5 || echo "Local branch is ahead or up-to-date"
-echo ""
+    if [ -z "$branch" ]; then
+        echo "❌ Could not determine the current branch."
+        return 1
+    fi
+    if ! [[ "$count" =~ ^[1-9][0-9]*$ ]] || ! git rev-parse -q --verify "HEAD~$count" >/dev/null; then
+        echo "❌ Cannot undo '$count' commit(s)."
+        return 1
+    fi
+    case "$RESET" in
+        soft|mixed|hard) ;;
+        *) echo "❌ RESET must be soft, mixed or hard."; return 1 ;;
+    esac
 
-# Perform the update using refspec
-git fetch origin "$BRANCH_NAME":"$BRANCH_NAME"
+    echo "These commits will be removed from '$branch' (reset: $RESET):"
+    git log --oneline -n "$count"
+    [ "$RESET" = hard ] && echo "⚠️  hard also DELETES their changes and all uncommitted work."
+    [ "$push" = yes ] && echo "⚠️  '$branch' will be FORCE PUSHED to $REMOTE."
+    read -r -p "Continue? (y/n): " answer
+    [ "$answer" = y ] || { echo "Cancelled."; return 0; }
 
-# Show status after update
-echo "✅ Update complete!"
-echo "📊 After update:"
-if git log --oneline origin/"$BRANCH_NAME".."$BRANCH_NAME" 2>/dev/null | grep -q .; then
-    echo "   Local '$BRANCH_NAME' is behind origin/$BRANCH_NAME"
-else
-    echo "   ✓ Local '$BRANCH_NAME' matches origin/$BRANCH_NAME"
-fi
+    git reset "--$RESET" "HEAD~$count" || return 1
+    if [ "$push" = yes ]; then
+        # with-lease: refuses if somebody else pushed in the meantime
+        git push --force-with-lease "$REMOTE" "$branch" || return 1
+    fi
+    echo "✅ Done!"
+}
 
-echo ""
-echo "💡 When ready to switch: git checkout $BRANCH_NAME (already up-to-date!)"
+menu() {
+    local choice value mode
+    echo "Branch: $(git branch --show-current)   Remote: $REMOTE"
+    echo
+    echo "1. Update a branch from the remote (without switching to it)"
+    echo "2. Undo last commit(s), local only"
+    echo "3. Undo last commit(s) and force push"
+    echo
+    read -r -p "Choice (Enter = quit): " choice
+    case "$choice" in
+        1)
+            git branch --format='  %(refname:short)'
+            read -r -p "Branch: " value
+            update_branch "$value"
+            ;;
+        2|3)
+            read -r -p "How many commits? [1]: " value
+            read -r -p "Changes: soft = keep staged, mixed = keep unstaged, hard = delete [$RESET]: " mode
+            RESET="${mode:-$RESET}"
+            undo_commits "$([ "$choice" = 3 ] && echo yes || echo no)" "${value:-1}"
+            ;;
+    esac
+}
 
+git rev-parse --git-dir >/dev/null || exit 1
 
-
-
-
-
-
-
-
-
-# second command that will revert the last commit
-#!/bin/bash
-
-# Exit immediately if any command fails
-set -e
-
-# Get current active branch
-CURRENT_BRANCH=$(git branch --show-current)
-
-if [ -z "$CURRENT_BRANCH" ]; then
-  echo "❌ Could not determine the current branch."
-  exit 1
-fi
-
-echo "✅ Current branch: $CURRENT_BRANCH"
-
-# Reset last commit
-echo "🔄 Resetting last commit..."
-git reset HEAD~1
-
-# Force push to origin
-echo "🚀 Force pushing to origin/$CURRENT_BRANCH..."
-git push -f origin "$CURRENT_BRANCH"
-
-echo "✅ Done!"
-
+case "${1:-}" in
+    "")        menu ;;
+    -h|--help) sed -n '2,16s/^# \{0,1\}//p' "$0" ;;
+    update)    update_branch "$2" ;;
+    undo)      undo_commits no "$2" ;;
+    undo-push) undo_commits yes "$2" ;;
+    *)         update_branch "$1" ;;
+esac
